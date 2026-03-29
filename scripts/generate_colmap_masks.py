@@ -46,6 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum score required before a predicted SAM3 mask is merged into the final exclusion mask.",
     )
     parser.add_argument(
+        "--video-batch-size",
+        type=int,
+        default=50,
+        help="Maximum number of frames per video-mode chunk. Only applies in video mode.",
+    )
+    parser.add_argument(
         "--no-debug",
         action="store_true",
         help="Skip writing source_folder/mask_debug/manifest.json.",
@@ -60,6 +66,7 @@ def main() -> int:
         checkpoint_path=args.checkpoint_path,
         mode=args.mode,
         confidence_threshold=args.confidence_threshold,
+        video_batch_size=args.video_batch_size,
         debug=not args.no_debug,
     )
     print(json.dumps(manifest, indent=2))

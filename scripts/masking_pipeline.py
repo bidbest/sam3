@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -67,8 +68,12 @@ def run_mask_generation(
     checkpoint_path: str | None = None,
     mode: str = "auto",
     confidence_threshold: float = 0.5,
+    video_batch_size: int = 50,
     debug: bool = True,
 ) -> dict:
+    if video_batch_size < 1:
+        raise ValueError("video_batch_size must be >= 1")
+
     layout = resolve_source_layout(source_folder=source_folder, mode=mode)
     layout.masks_dir.mkdir(parents=True, exist_ok=True)
     if debug:
@@ -85,8 +90,10 @@ def run_mask_generation(
             layout=layout,
             checkpoint_path=checkpoint_path,
             confidence_threshold=confidence_threshold,
+            video_batch_size=video_batch_size,
         )
 
+    manifest["video_batch_size"] = video_batch_size
     if debug:
         manifest_path = layout.debug_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -272,6 +279,7 @@ def _run_video_mode(
     layout: SourceLayout,
     checkpoint_path: str | None,
     confidence_threshold: float,
+    video_batch_size: int,
 ) -> dict:
     from sam3.model_builder import build_sam3_video_predictor
 
@@ -293,45 +301,50 @@ def _run_video_mode(
     prompt_frame_counts = {
         image_path.name: [] for image_path in layout.image_paths
     }
+    chunks = list(_iter_video_chunks(layout.image_paths, video_batch_size))
 
     for prompt in layout.prompts:
-        session = predictor.start_session(resource_path=str(layout.images_dir))
-        session_id = session["session_id"]
-        try:
-            predictor.add_prompt(session_id=session_id, frame_idx=0, text=prompt)
-            for result in predictor.propagate_in_video(
-                session_id=session_id,
-                propagation_direction="forward",
-                start_frame_idx=0,
-                max_frame_num_to_track=len(layout.image_paths),
-            ):
-                frame_index = result["frame_index"]
-                outputs = result["outputs"]
-                image_name = layout.image_paths[frame_index].name
-                exclusion_mask = _mask_from_video_outputs(
-                    outputs=outputs,
-                    image_shape=merged_masks[image_name].shape,
-                    confidence_threshold=confidence_threshold,
-                )
-                merged_masks[image_name] |= exclusion_mask
-                mask_path = layout.masks_dir / f"{layout.image_paths[frame_index].stem}.png"
-                _write_colmap_mask(
-                    mask_path=mask_path,
-                    excluded_mask=merged_masks[image_name],
-                )
-                prompt_frame_counts[image_name].append(
-                    {
-                        "prompt": prompt,
-                        "num_masks": int(
-                            _count_video_detections(
-                                outputs=outputs,
-                                confidence_threshold=confidence_threshold,
-                            )
-                        ),
-                    }
-                )
-        finally:
-            predictor.close_session(session_id=session_id)
+        for chunk_start, chunk_image_paths in chunks:
+            with _build_video_chunk_dir(chunk_image_paths) as chunk_dir:
+                session = predictor.start_session(resource_path=str(chunk_dir))
+                session_id = session["session_id"]
+                try:
+                    predictor.add_prompt(session_id=session_id, frame_idx=0, text=prompt)
+                    for result in predictor.propagate_in_video(
+                        session_id=session_id,
+                        propagation_direction="forward",
+                        start_frame_idx=0,
+                        max_frame_num_to_track=len(chunk_image_paths),
+                    ):
+                        frame_index = chunk_start + result["frame_index"]
+                        outputs = result["outputs"]
+                        image_name = layout.image_paths[frame_index].name
+                        exclusion_mask = _mask_from_video_outputs(
+                            outputs=outputs,
+                            image_shape=merged_masks[image_name].shape,
+                            confidence_threshold=confidence_threshold,
+                        )
+                        merged_masks[image_name] |= exclusion_mask
+                        mask_path = (
+                            layout.masks_dir / f"{layout.image_paths[frame_index].stem}.png"
+                        )
+                        _write_colmap_mask(
+                            mask_path=mask_path,
+                            excluded_mask=merged_masks[image_name],
+                        )
+                        prompt_frame_counts[image_name].append(
+                            {
+                                "prompt": prompt,
+                                "num_masks": int(
+                                    _count_video_detections(
+                                        outputs=outputs,
+                                        confidence_threshold=confidence_threshold,
+                                    )
+                                ),
+                            }
+                        )
+                finally:
+                    predictor.close_session(session_id=session_id)
 
     frame_entries = []
     for image_path in layout.image_paths:
@@ -350,7 +363,34 @@ def _run_video_mode(
             }
         )
 
-    return _build_manifest(layout=layout, frame_entries=frame_entries)
+    manifest = _build_manifest(layout=layout, frame_entries=frame_entries)
+    manifest["video_chunk_count"] = len(chunks)
+    manifest["video_chunk_size"] = video_batch_size
+    return manifest
+
+
+def _iter_video_chunks(
+    image_paths: list[Path], video_batch_size: int
+) -> Iterable[tuple[int, list[Path]]]:
+    for start in range(0, len(image_paths), video_batch_size):
+        yield start, image_paths[start : start + video_batch_size]
+
+
+class _build_video_chunk_dir:
+    def __init__(self, image_paths: list[Path]):
+        self.image_paths = image_paths
+        self.temp_dir: tempfile.TemporaryDirectory[str] | None = None
+
+    def __enter__(self) -> Path:
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="sam3_video_chunk_")
+        chunk_dir = Path(self.temp_dir.name)
+        for image_path in self.image_paths:
+            (chunk_dir / image_path.name).symlink_to(image_path)
+        return chunk_dir
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.temp_dir is not None:
+            self.temp_dir.cleanup()
 
 
 def _mask_from_video_outputs(
