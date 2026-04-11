@@ -5,7 +5,6 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
 
 import numpy as np
 import torch
@@ -31,22 +30,7 @@ IMAGE_EXTENSIONS = {
     ".tiff",
     ".webp",
 }
-DEFAULT_PROMPTS = [
-    "person",
-    "pedestrian",
-    "bicycle",
-    "motorcycle",
-    "scooter",
-    "car",
-    "truck",
-    "bus",
-    "train",
-    "boat",
-    "airplane",
-    "bird",
-    "dog",
-    "cat",
-]
+MASK_CLASSES_FILE_NAME = "masks_classes.json"
 
 
 @dataclass(frozen=True)
@@ -56,8 +40,8 @@ class SourceLayout:
     image_paths: list[Path]
     mode: str
     mode_reason: str
-    prompt_file: Path | None
-    prompts: list[str]
+    mask_classes_file: Path
+    mask_text_prompt: str
     masks_dir: Path
     debug_dir: Path
 
@@ -130,8 +114,8 @@ def resolve_source_layout(
             "Image stems must be unique because masks are written as <stem>.png."
         )
 
-    prompt_file = source_path / "masks_list.txt"
-    prompts = load_prompts(prompt_file if prompt_file.is_file() else None)
+    mask_classes_file = source_path / MASK_CLASSES_FILE_NAME
+    mask_text_prompt = load_mask_text_prompt(mask_classes_file)
     resolved_mode, mode_reason = detect_mode(source_path=source_path, mode=mode)
 
     return SourceLayout(
@@ -140,8 +124,8 @@ def resolve_source_layout(
         image_paths=image_paths,
         mode=resolved_mode,
         mode_reason=mode_reason,
-        prompt_file=prompt_file if prompt_file.is_file() else None,
-        prompts=prompts,
+        mask_classes_file=mask_classes_file,
+        mask_text_prompt=mask_text_prompt,
         masks_dir=source_path / "masks",
         debug_dir=source_path / "mask_debug",
     )
@@ -175,19 +159,30 @@ def detect_mode(*, source_path: Path, mode: str) -> tuple[str, str]:
     return "image", "no top-level source video found"
 
 
-def load_prompts(prompt_file: Path | None) -> list[str]:
-    if prompt_file is None:
-        return list(DEFAULT_PROMPTS)
+def load_mask_text_prompt(mask_classes_file: Path) -> str:
+    try:
+        payload = json.loads(mask_classes_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in mask classes file: {mask_classes_file}") from exc
 
-    prompts: list[str] = []
-    for raw_line in prompt_file.read_text(encoding="utf-8").splitlines():
-        prompt = raw_line.strip()
-        if not prompt or prompt.startswith("#"):
-            continue
-        prompts.append(prompt)
-    if not prompts:
-        raise ValueError(f"Prompt file is empty: {prompt_file}")
-    return prompts
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"Mask classes file must contain a JSON object: {mask_classes_file}"
+        )
+
+    mask_text_prompt = payload.get("mask_text_prompt")
+    if not isinstance(mask_text_prompt, str):
+        raise ValueError(
+            f"'mask_text_prompt' must be a string in {mask_classes_file}"
+        )
+
+    normalized_prompt = mask_text_prompt.strip()
+    if not normalized_prompt:
+        raise ValueError(
+            f"'mask_text_prompt' must not be empty in {mask_classes_file}"
+        )
+
+    return normalized_prompt
 
 
 def _run_image_mode(
@@ -213,10 +208,10 @@ def _run_image_mode(
 
     frame_entries = []
     for image_path in layout.image_paths:
-        excluded_mask, prompt_details = _predict_image_exclusion_mask(
+        excluded_mask, detection_count = _predict_image_exclusion_mask(
             processor=processor,
             image_path=image_path,
-            prompts=layout.prompts,
+            prompt=layout.mask_text_prompt,
             confidence_threshold=confidence_threshold,
         )
         mask_path = layout.masks_dir / f"{image_path.stem}.png"
@@ -226,8 +221,8 @@ def _run_image_mode(
                 "image": image_path.name,
                 "mask": mask_path.name,
                 "excluded_pixels": int(excluded_mask.sum()),
-                "detections": int(sum(item["num_masks"] for item in prompt_details)),
-                "prompts": prompt_details,
+                "detections": detection_count,
+                "mask_text_prompt": layout.mask_text_prompt,
             }
         )
 
@@ -238,40 +233,30 @@ def _predict_image_exclusion_mask(
     *,
     processor,
     image_path: Path,
-    prompts: Iterable[str],
+    prompt: str,
     confidence_threshold: float,
-) -> tuple[np.ndarray, list[dict]]:
+) -> tuple[np.ndarray, int]:
     with Image.open(image_path) as image:
         rgb_image = image.convert("RGB")
         width, height = rgb_image.size
         state = processor.set_image(rgb_image)
+        processor.reset_all_prompts(state)
+        state = processor.set_text_prompt(prompt=prompt, state=state)
+        scores = state["scores"].detach().cpu()
+        masks = state["masks"].detach().cpu().numpy()
+
+        keep = scores >= confidence_threshold
+        selected_masks = masks[keep.numpy()] if len(masks) else np.zeros(
+            (0, 1, height, width), dtype=bool
+        )
         merged_mask = np.zeros((height, width), dtype=bool)
-        prompt_details = []
+        if selected_masks.size:
+            if selected_masks.ndim == 4:
+                merged_mask |= selected_masks[:, 0].any(axis=0)
+            else:
+                merged_mask |= selected_masks.any(axis=0)
 
-        for prompt in prompts:
-            processor.reset_all_prompts(state)
-            state = processor.set_text_prompt(prompt=prompt, state=state)
-            scores = state["scores"].detach().cpu()
-            masks = state["masks"].detach().cpu().numpy()
-
-            keep = scores >= confidence_threshold
-            selected_masks = masks[keep.numpy()] if len(masks) else np.zeros(
-                (0, 1, height, width), dtype=bool
-            )
-            if selected_masks.size:
-                if selected_masks.ndim == 4:
-                    merged_mask |= selected_masks[:, 0].any(axis=0)
-                else:
-                    merged_mask |= selected_masks.any(axis=0)
-
-            prompt_details.append(
-                {
-                    "prompt": prompt,
-                    "num_masks": int(selected_masks.shape[0]),
-                }
-            )
-
-    return merged_mask, prompt_details
+    return merged_mask, int(selected_masks.shape[0])
 
 
 def _run_video_mode(
@@ -298,53 +283,50 @@ def _run_video_mode(
         mask_path = layout.masks_dir / f"{image_path.stem}.png"
         _write_colmap_mask(mask_path=mask_path, excluded_mask=merged_masks[image_path.name])
 
-    prompt_frame_counts = {
-        image_path.name: [] for image_path in layout.image_paths
-    }
     chunks = list(_iter_video_chunks(layout.image_paths, video_batch_size))
 
-    for prompt in layout.prompts:
-        for chunk_start, chunk_image_paths in chunks:
-            with _build_video_chunk_dir(chunk_image_paths) as chunk_dir:
-                session = predictor.start_session(resource_path=str(chunk_dir))
-                session_id = session["session_id"]
-                try:
-                    predictor.add_prompt(session_id=session_id, frame_idx=0, text=prompt)
-                    for result in predictor.propagate_in_video(
-                        session_id=session_id,
-                        propagation_direction="forward",
-                        start_frame_idx=0,
-                        max_frame_num_to_track=len(chunk_image_paths),
-                    ):
-                        frame_index = chunk_start + result["frame_index"]
-                        outputs = result["outputs"]
-                        image_name = layout.image_paths[frame_index].name
-                        exclusion_mask = _mask_from_video_outputs(
+    frame_detection_counts = {image_path.name: 0 for image_path in layout.image_paths}
+
+    for chunk_start, chunk_image_paths in chunks:
+        with _build_video_chunk_dir(chunk_image_paths) as chunk_dir:
+            session = predictor.start_session(resource_path=str(chunk_dir))
+            session_id = session["session_id"]
+            try:
+                predictor.add_prompt(
+                    session_id=session_id,
+                    frame_idx=0,
+                    text=layout.mask_text_prompt,
+                )
+                for result in predictor.propagate_in_video(
+                    session_id=session_id,
+                    propagation_direction="forward",
+                    start_frame_idx=0,
+                    max_frame_num_to_track=len(chunk_image_paths),
+                ):
+                    frame_index = chunk_start + result["frame_index"]
+                    outputs = result["outputs"]
+                    image_name = layout.image_paths[frame_index].name
+                    exclusion_mask = _mask_from_video_outputs(
+                        outputs=outputs,
+                        image_shape=merged_masks[image_name].shape,
+                        confidence_threshold=confidence_threshold,
+                    )
+                    merged_masks[image_name] |= exclusion_mask
+                    frame_detection_counts[image_name] += int(
+                        _count_video_detections(
                             outputs=outputs,
-                            image_shape=merged_masks[image_name].shape,
                             confidence_threshold=confidence_threshold,
                         )
-                        merged_masks[image_name] |= exclusion_mask
-                        mask_path = (
-                            layout.masks_dir / f"{layout.image_paths[frame_index].stem}.png"
-                        )
-                        _write_colmap_mask(
-                            mask_path=mask_path,
-                            excluded_mask=merged_masks[image_name],
-                        )
-                        prompt_frame_counts[image_name].append(
-                            {
-                                "prompt": prompt,
-                                "num_masks": int(
-                                    _count_video_detections(
-                                        outputs=outputs,
-                                        confidence_threshold=confidence_threshold,
-                                    )
-                                ),
-                            }
-                        )
-                finally:
-                    predictor.close_session(session_id=session_id)
+                    )
+                    mask_path = (
+                        layout.masks_dir / f"{layout.image_paths[frame_index].stem}.png"
+                    )
+                    _write_colmap_mask(
+                        mask_path=mask_path,
+                        excluded_mask=merged_masks[image_name],
+                    )
+            finally:
+                predictor.close_session(session_id=session_id)
 
     frame_entries = []
     for image_path in layout.image_paths:
@@ -356,10 +338,8 @@ def _run_video_mode(
                 "image": image_path.name,
                 "mask": mask_path.name,
                 "excluded_pixels": int(excluded_mask.sum()),
-                "detections": int(
-                    sum(item["num_masks"] for item in prompt_frame_counts[image_path.name])
-                ),
-                "prompts": prompt_frame_counts[image_path.name],
+                "detections": frame_detection_counts[image_path.name],
+                "mask_text_prompt": layout.mask_text_prompt,
             }
         )
 
@@ -434,10 +414,10 @@ def _build_manifest(*, layout: SourceLayout, frame_entries: list[dict]) -> dict:
         "source_folder": str(layout.source_folder),
         "images_dir": str(layout.images_dir),
         "masks_dir": str(layout.masks_dir),
+        "mask_classes_file": str(layout.mask_classes_file),
+        "mask_text_prompt": layout.mask_text_prompt,
         "mode": layout.mode,
         "mode_reason": layout.mode_reason,
-        "prompt_file": str(layout.prompt_file) if layout.prompt_file else None,
-        "prompts": layout.prompts,
         "num_images": len(layout.image_paths),
         "frames": frame_entries,
     }

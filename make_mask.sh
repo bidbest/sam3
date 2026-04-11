@@ -61,6 +61,7 @@ echo "Using repo root: ${REPO_ROOT}"
 echo "Using source folder mount: ${SOURCE_FOLDER_PATH}"
 echo "Using container source path: /workspace/source_folder"
 echo "Using cache path: ${TORCH_CACHE_PATH}"
+echo "Using mask classes file: ${SOURCE_FOLDER_PATH}/masks_classes.json"
 if [[ -n "${VIDEO_BATCH_SIZE}" ]]; then
   echo "Using video batch size: ${VIDEO_BATCH_SIZE}"
 fi

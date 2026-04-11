@@ -16,6 +16,12 @@ for import_root in (SCRIPTS_DIR, SAM3_ROOT):
 from masking_pipeline import run_mask_generation
 
 
+DEFAULT_MASK_CLASSES = {
+    "mask_text_prompt": "people, car",
+}
+MASK_CLASSES_FILE_NAME = "masks_classes.json"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -25,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "source_folder",
-        help="Folder containing images/ and optional masks_list.txt",
+        help="Folder containing images/ and an optional masks_classes.json prompt config.",
     )
     parser.add_argument(
         "--checkpoint",
@@ -61,8 +67,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    source_folder = Path(args.source_folder).expanduser().resolve()
+    mask_classes_file = source_folder / MASK_CLASSES_FILE_NAME
+    if not mask_classes_file.exists():
+        mask_classes_file.write_text(
+            json.dumps(DEFAULT_MASK_CLASSES, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     manifest = run_mask_generation(
-        args.source_folder,
+        source_folder,
         checkpoint_path=args.checkpoint_path,
         mode=args.mode,
         confidence_threshold=args.confidence_threshold,
